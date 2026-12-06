@@ -1,4 +1,4 @@
-# AviUtl2 Alias Preview
+# AviUtl2　Alias　Manager
 
 AviUtl2用の汎用プラグイン（`.aux2`）です。
 インストールされているエイリアス（`.object` / `.effect`）を一覧表示し、内容を編集・保存できます。
@@ -16,7 +16,7 @@ AviUtl2用の汎用プラグイン（`.aux2`）です。
 
 ## インストール
 
-ビルド済みの `AliasPreview.aux2` を、AviUtl2のプラグインフォルダへコピーしてAviUtl2を再起動します。
+ビルド済みの `AliasManager.aux2` を、AviUtl2のプラグインフォルダへコピーしてAviUtl2を再起動します。
 
 ## 起動方法
 
@@ -68,7 +68,7 @@ AviUtl2用の汎用プラグイン（`.aux2`）です。
 ```text
 %ProgramData%\aviutl2\Alias
 %APPDATA%\aviutl2\Alias
-AliasPreview.aux2 と同じフォルダにある Alias
+AliasManager.aux2 と同じフォルダにある Alias
 ```
 
 検索対象は `.object` と `.effect` のみです。
@@ -95,8 +95,8 @@ cmake --build build --config Release
 生成先はビルド環境によって異なります。
 
 ```text
-build/AliasPreview.aux2
-build/Release/AliasPreview.aux2
+build/AliasManager.aux2
+build/Release/AliasManager.aux2
 ```
 
 生成されたファイルをAviUtl2のプラグインフォルダへコピーしてください。
