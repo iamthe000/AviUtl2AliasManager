@@ -19,4 +19,4 @@ target_link_libraries(AliasPreview PRIVATE comctl32 shell32 gdiplus ole32 comdlg
 if(MINGW)
     target_link_options(AliasPreview PRIVATE -static-libgcc -static-libstdc++)
 endif()
-set_target_properties(AliasPreview PROPERTIES PREFIX "" SUFFIX ".aux2")
+set_target_properties(AliasPreview PROPERTIES PREFIX "" OUTPUT_NAME "AliasManager" SUFFIX ".aux2")
