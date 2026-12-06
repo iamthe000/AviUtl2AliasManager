@@ -2,36 +2,28 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shlobj.h>
-#include <gdiplus.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
 #include <algorithm>
 #include <cwctype>
-#include <memory>
-#include <cstdint>
-#include <cstring>
 #include "plugin2.h"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shell32.lib")
-#pragma comment(lib, "gdiplus.lib")
-
 namespace fs = std::filesystem;
 
-static const wchar_t* kWindowClass = L"AviUtl2AliasPreviewWindow";
+static const wchar_t* kWindowClass = L"AviUtl2AliasManagerWindow";
 static const wchar_t* kWindowTitle = L"エイリアス一覧";
 static const int kSearchId = 1001;
 static const int kListId = 1002;
-static const int kPreviewId = 1003;
+static const int kEditorId = 1003;
 static const int kInsertId = 1004;
 static const int kReloadId = 1005;
 static const int kSaveId = 1006;
 static const int kDuplicateId = 1007;
 static const int kRenameId = 1008;
-static const UINT kPreviewReadyMessage = WM_APP + 42;
-
 struct AliasEntry {
     fs::path path;
     std::wstring name;
@@ -43,7 +35,6 @@ static HINSTANCE g_instance = nullptr;
 static HWND g_window = nullptr;
 static HWND g_search = nullptr;
 static HWND g_list = nullptr;
-static HWND g_preview = nullptr;
 static HWND g_editor = nullptr;
 static HWND g_insert = nullptr;
 static HWND g_save = nullptr;
@@ -54,25 +45,6 @@ static EDIT_HANDLE* g_edit = nullptr;
 static std::vector<AliasEntry> g_entries;
 static std::vector<size_t> g_visible;
 static std::string g_selectedData;
-static ULONG_PTR g_gdiplusToken = 0;
-static std::unique_ptr<Gdiplus::Image> g_previewImage;
-static bool g_previewRendering = false;
-static std::wstring g_previewStatus;
-static uint64_t g_previewGeneration = 0;
-
-struct PreviewJob {
-    std::string alias;
-    uint64_t generation = 0;
-    OBJECT_HANDLE object = nullptr;
-    std::vector<OBJECT_HANDLE> objects;
-    int layer = 0;
-    int frame = 0;
-    int width = 0;
-    int height = 0;
-    int pitch = 0;
-    std::vector<unsigned char> pixels;
-};
-
 static std::wstring utf8_to_wide(const std::string& value) {
     if (value.empty()) return {};
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0);
@@ -167,124 +139,8 @@ static std::wstring alias_summary(const AliasEntry& entry) {
     return result;
 }
 
-static fs::path find_preview_image(const AliasEntry& entry) {
-    const auto base = entry.path.parent_path() / entry.path.stem();
-    const wchar_t* extensions[] = { L".png", L".jpg", L".jpeg", L".bmp" };
-    for (const auto* ext : extensions) {
-        auto candidate = base;
-        candidate += ext;
-        std::error_code ec;
-        if (fs::is_regular_file(candidate, ec)) return candidate;
-    }
-    return {};
-}
-
-static void delete_preview_object_proc(void* param, EDIT_SECTION* edit) {
-    auto* job = static_cast<PreviewJob*>(param);
-    if (edit && edit->delete_object) {
-        // An alias can create multiple objects while returning only the first
-        // object's handle. Delete every object collected during creation.
-        for (auto it = job->objects.rbegin(); it != job->objects.rend(); ++it) {
-            if (*it) edit->delete_object(*it);
-        }
-        job->objects.clear();
-        job->object = nullptr;
-    }
-    // Notify the UI only after the edit-section callback has actually run.
-    // This prevents the preview image from being shown while the temporary
-    // object is still present on the timeline.
-    if (g_window) {
-        PostMessageW(g_window, kPreviewReadyMessage, 0, reinterpret_cast<LPARAM>(job));
-    } else {
-        delete job;
-    }
-}
-
-static void finish_preview_job(PreviewJob* job) {
-    if (g_edit && job->object) {
-        if (g_edit->call_edit_section_param(job, delete_preview_object_proc)) return;
-    }
-    // If deletion could not be queued, there is no safe way to display the
-    // result as a completed preview; still release the temporary job.
-    if (g_window) PostMessageW(g_window, kPreviewReadyMessage, 0, reinterpret_cast<LPARAM>(job));
-    else delete job;
-}
-
-static void preview_render_callback(void* param, int, const void* buffer, int width, int height, int pitch) {
-    auto* job = static_cast<PreviewJob*>(param);
-    if (buffer && width > 0 && height > 0 && pitch >= width * 4) {
-        job->width = width;
-        job->height = height;
-        job->pitch = pitch;
-        job->pixels.resize(static_cast<size_t>(pitch) * static_cast<size_t>(height));
-        for (int y = 0; y < height; ++y) {
-            std::memcpy(job->pixels.data() + static_cast<size_t>(y) * pitch,
-                        static_cast<const unsigned char*>(buffer) + static_cast<size_t>(y) * pitch,
-                        static_cast<size_t>(pitch));
-        }
-    }
-    finish_preview_job(job);
-}
-
-static void create_preview_object_proc(void* param, EDIT_SECTION* edit) {
-    auto* job = static_cast<PreviewJob*>(param);
-    if (!edit || !edit->info || !edit->create_object_from_alias) return;
-    // Put the temporary object on a new layer so the user's current project is
-    // not overwritten. It is removed as soon as rendering completes.
-    const int layer = std::max(edit->info->layer + 1, edit->info->layer_max + 1);
-    job->layer = layer;
-    job->frame = std::max(0, edit->info->frame);
-    job->object = edit->create_object_from_alias(job->alias.c_str(), layer, job->frame, 0);
-
-    if (!job->object || !edit->find_object || !edit->get_object_layer_frame) return;
-
-    // create_object_from_alias() may create a stack of objects on subsequent
-    // layers. Those layers were above the old project maximum, so enumerate
-    // the temporary range and remember every newly-created handle.
-    const int lastLayer = std::max(layer, edit->info->layer_max) + 64;
-    for (int currentLayer = layer; currentLayer <= lastLayer; ++currentLayer) {
-        int currentFrame = 0;
-        for (;;) {
-            auto found = edit->find_object(currentLayer, currentFrame);
-            if (!found) break;
-            auto range = edit->get_object_layer_frame(found);
-            if (range.layer != currentLayer) break;
-            job->objects.push_back(found);
-            if (range.end < currentFrame) break;
-            currentFrame = range.end + 1;
-        }
-    }
-    if (job->objects.empty()) job->objects.push_back(job->object);
-}
-
-static void request_rendered_preview(const AliasEntry& entry) {
-    auto* job = new PreviewJob;
-    job->alias = entry.data;
-    job->generation = g_previewGeneration;
-    g_previewRendering = true;
-    g_previewStatus = L"AviUtl2でプレビューを生成中…";
-    InvalidateRect(g_editor, nullptr, TRUE);
-
-    if (!g_edit || !g_edit->call_edit_section_param ||
-        !g_edit->call_edit_section_param(job, create_preview_object_proc) || !job->object) {
-        g_previewRendering = false;
-        g_previewStatus = L"このエイリアスを一時オブジェクトとして生成できません。";
-        delete job;
-        InvalidateRect(g_editor, nullptr, TRUE);
-        return;
-    }
-    if (!g_edit->rendering_object_video ||
-        !g_edit->rendering_object_video(job->object, job->frame, true, job, preview_render_callback)) {
-        finish_preview_job(job);
-    }
-}
-
-static void update_preview() {
-    ++g_previewGeneration;
-    g_previewImage.reset();
+static void update_selection() {
     g_selectedData.clear();
-    g_previewRendering = false;
-    g_previewStatus.clear();
     int selected = ListView_GetNextItem(g_list, -1, LVNI_SELECTED);
     if (selected < 0 || static_cast<size_t>(selected) >= g_visible.size()) {
         EnableWindow(g_insert, FALSE);
@@ -292,7 +148,6 @@ static void update_preview() {
         EnableWindow(g_duplicate, FALSE);
         EnableWindow(g_rename, FALSE);
         SetWindowTextW(g_editor, L"");
-        InvalidateRect(g_editor, nullptr, TRUE);
         return;
     }
     const auto& entry = g_entries[g_visible[selected]];
@@ -302,7 +157,6 @@ static void update_preview() {
     EnableWindow(g_save, TRUE);
     EnableWindow(g_duplicate, TRUE);
     EnableWindow(g_rename, TRUE);
-    InvalidateRect(g_editor, nullptr, TRUE);
 }
 
 static void refresh_list() {
@@ -325,44 +179,7 @@ static void refresh_list() {
         g_visible.push_back(i);
     }
     if (!g_visible.empty()) ListView_SetItemState(g_list, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-    update_preview();
-}
-
-static void paint_preview(HWND hwnd) {
-    PAINTSTRUCT ps{};
-    HDC dc = BeginPaint(hwnd, &ps);
-    RECT rc{};
-    GetClientRect(hwnd, &rc);
-    FillRect(dc, &rc, GetSysColorBrush(COLOR_WINDOW));
-    SetBkMode(dc, TRANSPARENT);
-    int selected = ListView_GetNextItem(g_list, -1, LVNI_SELECTED);
-    if (selected < 0 || static_cast<size_t>(selected) >= g_visible.size()) {
-        DrawTextW(dc, L"エイリアスを選択してください", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        EndPaint(hwnd, &ps);
-        return;
-    }
-    const auto& entry = g_entries[g_visible[selected]];
-    RECT imageRc = rc;
-    imageRc.bottom = std::min(rc.bottom, rc.top + 230);
-    if (g_previewRendering) {
-        DrawTextW(dc, g_previewStatus.c_str(), -1, &imageRc, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
-    } else if (g_previewImage) {
-        Gdiplus::Graphics graphics(dc);
-        const auto iw = g_previewImage->GetWidth();
-        const auto ih = g_previewImage->GetHeight();
-        if (iw > 0 && ih > 0) {
-            double scale = std::min(static_cast<double>(imageRc.right - imageRc.left - 16) / iw, static_cast<double>(imageRc.bottom - imageRc.top - 16) / ih);
-            int w = static_cast<int>(iw * scale);
-            int h = static_cast<int>(ih * scale);
-            int x = imageRc.left + (imageRc.right - imageRc.left - w) / 2;
-            int y = imageRc.top + (imageRc.bottom - imageRc.top - h) / 2;
-            graphics.DrawImage(g_previewImage.get(), x, y, w, h);
-        }
-    } else {
-        DrawTextW(dc, g_previewStatus.empty() ? L"プレビューを生成できません。" : g_previewStatus.c_str(), -1, &imageRc, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
-    }
-    // Do not show the alias source text in the preview pane.
-    EndPaint(hwnd, &ps);
+    update_selection();
 }
 
 static void insert_selected() {
@@ -412,7 +229,7 @@ static void duplicate_selected() {
     std::error_code ec;
     fs::copy_file(entry.path, fs::path(target), fs::copy_options::none, ec);
     if (ec) {
-        MessageBoxW(g_window, L"エイリアスを複製できませんでした。", L"Alias Preview", MB_ICONERROR);
+        MessageBoxW(g_window, L"エイリアスを複製できませんでした。", L"Alias Manager", MB_ICONERROR);
         return;
     }
     refresh_list();
@@ -429,18 +246,10 @@ static void rename_selected() {
     std::error_code ec;
     fs::rename(entry.path, targetPath, ec);
     if (ec) {
-        MessageBoxW(g_window, L"エイリアス名を変更できませんでした。", L"Alias Preview", MB_ICONERROR);
+        MessageBoxW(g_window, L"エイリアス名を変更できませんでした。", L"Alias Manager", MB_ICONERROR);
         return;
     }
     refresh_list();
-}
-
-static LRESULT CALLBACK preview_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-    if (message == WM_PAINT) {
-        paint_preview(hwnd);
-        return 0;
-    }
-    return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -450,7 +259,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
         g_search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 8, 8, 260, 26, hwnd, reinterpret_cast<HMENU>(kSearchId), nullptr, nullptr);
         g_reload = CreateWindowExW(0, L"BUTTON", L"再読み込み", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 276, 8, 92, 26, hwnd, reinterpret_cast<HMENU>(kReloadId), nullptr, nullptr);
         g_list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 8, 42, 360, 480, hwnd, reinterpret_cast<HMENU>(kListId), nullptr, nullptr);
-        g_editor = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_HSCROLL, 376, 42, 400, 480, hwnd, reinterpret_cast<HMENU>(kPreviewId), nullptr, nullptr);
+        g_editor = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_HSCROLL, 376, 42, 400, 480, hwnd, reinterpret_cast<HMENU>(kEditorId), nullptr, nullptr);
         g_insert = CreateWindowExW(0, L"BUTTON", L"タイムラインに追加", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 376, 530, 180, 30, hwnd, reinterpret_cast<HMENU>(kInsertId), nullptr, nullptr);
         g_save = CreateWindowExW(0, L"BUTTON", L"エイリアスを保存", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 564, 530, 180, 30, hwnd, reinterpret_cast<HMENU>(kSaveId), nullptr, nullptr);
         g_duplicate = CreateWindowExW(0, L"BUTTON", L"複製", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 8, 530, 80, 30, hwnd, reinterpret_cast<HMENU>(kDuplicateId), nullptr, nullptr);
@@ -528,7 +337,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
         break;
     case WM_NOTIFY:
         if (reinterpret_cast<LPNMHDR>(lparam)->hwndFrom == g_list && reinterpret_cast<LPNMHDR>(lparam)->code == LVN_ITEMCHANGED) {
-            update_preview();
+            update_selection();
             return 0;
         }
         if (reinterpret_cast<LPNMHDR>(lparam)->hwndFrom == g_list && reinterpret_cast<LPNMHDR>(lparam)->code == NM_DBLCLK) {
@@ -536,36 +345,6 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
             return 0;
         }
         break;
-    case kPreviewReadyMessage: {
-        auto* job = reinterpret_cast<PreviewJob*>(lparam);
-        if (job && job->generation == g_previewGeneration && !job->pixels.empty()) {
-            auto bitmap = std::make_unique<Gdiplus::Bitmap>(job->width, job->height, PixelFormat32bppARGB);
-            Gdiplus::Rect rect(0, 0, job->width, job->height);
-            Gdiplus::BitmapData data{};
-            if (bitmap->LockBits(&rect, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &data) == Gdiplus::Ok) {
-                for (int y = 0; y < job->height; ++y) {
-                    auto* dst = static_cast<unsigned char*>(data.Scan0) + static_cast<size_t>(y) * data.Stride;
-                    const auto* src = job->pixels.data() + static_cast<size_t>(y) * job->pitch;
-                    for (int x = 0; x < job->width; ++x) {
-                        // AviUtl2 supplies RGBA; GDI+ stores 32bpp ARGB as BGRA.
-                        dst[x * 4 + 0] = src[x * 4 + 2];
-                        dst[x * 4 + 1] = src[x * 4 + 1];
-                        dst[x * 4 + 2] = src[x * 4 + 0];
-                        dst[x * 4 + 3] = src[x * 4 + 3];
-                    }
-                }
-                bitmap->UnlockBits(&data);
-                g_previewImage = std::move(bitmap);
-                g_previewStatus.clear();
-            }
-        } else if (job && job->generation == g_previewGeneration) {
-            g_previewStatus = L"AviUtl2がフレームを描画できませんでした。";
-        }
-        g_previewRendering = false;
-        InvalidateRect(g_editor, nullptr, TRUE);
-        delete job;
-        return 0;
-    }
     case WM_DESTROY:
         g_window = nullptr;
         return 0;
@@ -587,27 +366,16 @@ extern "C" __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable() {
 }
 
 extern "C" __declspec(dllexport) bool InitializePlugin(DWORD version) {
-    Gdiplus::GdiplusStartupInput input;
-    return Gdiplus::GdiplusStartup(&g_gdiplusToken, &input, nullptr) == Gdiplus::Ok;
+    return true;
 }
 
 extern "C" __declspec(dllexport) void UninitializePlugin() {
-    g_previewImage.reset();
-    if (g_gdiplusToken) Gdiplus::GdiplusShutdown(g_gdiplusToken);
 }
 
 extern "C" __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host) {
     if (!host || !host->register_window_client || !host->create_edit_handle) return;
     INITCOMMONCONTROLSEX controls{ sizeof(INITCOMMONCONTROLSEX), ICC_LISTVIEW_CLASSES };
     InitCommonControlsEx(&controls);
-    WNDCLASSEXW previewClass{};
-    previewClass.cbSize = sizeof(previewClass);
-    previewClass.lpfnWndProc = preview_proc;
-    previewClass.hInstance = g_instance;
-    previewClass.lpszClassName = L"AviUtl2AliasPreviewCanvas";
-    previewClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    previewClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-    RegisterClassExW(&previewClass);
     WNDCLASSEXW windowClass{};
     windowClass.cbSize = sizeof(windowClass);
     windowClass.lpfnWndProc = window_proc;
