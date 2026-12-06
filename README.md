@@ -1,4 +1,4 @@
-# AviUtl2　Alias　Manager
+# AviUtl2 Alias Preview
 
 AviUtl2用の汎用プラグイン（`.aux2`）です。
 インストールされているエイリアス（`.object` / `.effect`）を一覧表示し、内容を編集・保存できます。
