@@ -574,8 +574,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
 }
 
 static COMMON_PLUGIN_TABLE g_pluginTable = {
-    L"Alias Preview",
-    L"AviUtl2 alias browser with preview panel"
+    L"AviUtl2AliasManager",
+    L"AviUtl2 alias manager"
 };
 
 extern "C" __declspec(dllexport) DWORD RequiredVersion() {
