@@ -1,0 +1,89 @@
+name: Release
+
+# Push a version tag (e.g. v1.0.1) to build and publish a release with:
+#   - AliasManager.au2pkg.zip   (for AviUtl2 catalog / drag-and-drop install)
+#   - AliasManager.aux2         (raw plugin)
+#   - AliasManager-<version>.zip
+#   - AliasManager-<version>.tar.gz
+# Manual runs (workflow_dispatch) only build and upload artifacts,
+# they do not create a release.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Checkout AviUtl2 SDK (mirror)
+        uses: actions/checkout@v4
+        with:
+          repository: aviutl2/aviutl2_sdk_mirror
+          path: aviutl2_sdk_mirror
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 `
+            -DAVIUTL2_SDK_INCLUDE_DIR="$env:GITHUB_WORKSPACE/aviutl2_sdk_mirror/include/aviutl2_sdk"
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $env:GITHUB_REF_NAME.TrimStart("v")
+          } else {
+            "dev"
+          }
+          $aux2 = "build/Release/AliasManager.aux2"
+          if (-not (Test-Path $aux2)) { $aux2 = "build/AliasManager.aux2" }
+          if (-not (Test-Path $aux2)) { throw "AliasManager.aux2 not found" }
+
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $aux2 dist/AliasManager.aux2
+
+          # .au2pkg.zip: package.ini + Plugin/AliasManager/AliasManager.aux2
+          New-Item -ItemType Directory -Force pkg/Plugin/AliasManager | Out-Null
+          Copy-Item packaging/package.ini pkg/package.ini
+          Copy-Item $aux2 pkg/Plugin/AliasManager/AliasManager.aux2
+          Compress-Archive -Path pkg/* -DestinationPath dist/AliasManager.au2pkg.zip -Force
+
+          # plain zip / tar.gz with docs
+          New-Item -ItemType Directory -Force bundle | Out-Null
+          Copy-Item $aux2 bundle/AliasManager.aux2
+          Copy-Item README.md, LICENSE bundle/
+          Compress-Archive -Path bundle/* -DestinationPath "dist/AliasManager-$version.zip" -Force
+          tar -czf "dist/AliasManager-$version.tar.gz" -C bundle .
+
+          Get-ChildItem dist
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AliasManager
+          path: dist/*
+
+      - name: Create release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME `
+            --title $env:GITHUB_REF_NAME `
+            --generate-notes `
+            dist/AliasManager.au2pkg.zip `
+            dist/AliasManager.aux2 `
+            dist/*.zip `
+            dist/*.tar.gz
