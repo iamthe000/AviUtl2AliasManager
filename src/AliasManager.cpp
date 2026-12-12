@@ -116,29 +116,6 @@ static void collect_aliases() {
     });
 }
 
-static std::wstring alias_summary(const AliasEntry& entry) {
-    std::wstring result;
-    std::string line;
-    size_t pos = 0;
-    int shown = 0;
-    while (pos < entry.data.size() && shown < 14) {
-        size_t end = entry.data.find_first_of("\r\n", pos);
-        if (end == std::string::npos) end = entry.data.size();
-        line.assign(entry.data.data() + pos, end - pos);
-        pos = end + 1;
-        while (pos < entry.data.size() && (entry.data[pos] == '\r' || entry.data[pos] == '\n')) ++pos;
-        if (line.empty()) continue;
-        auto wide = utf8_to_wide(line);
-        if (wide.empty()) continue;
-        if (wide.size() > 64) wide.resize(64);
-        result += wide;
-        result += L"\r\n";
-        ++shown;
-    }
-    if (result.empty()) result = L"エイリアスの内容を表示できません。";
-    return result;
-}
-
 static void update_selection() {
     g_selectedData.clear();
     int selected = ListView_GetNextItem(g_list, -1, LVNI_SELECTED);
@@ -226,8 +203,9 @@ static void duplicate_selected() {
     const auto& entry = g_entries[static_cast<size_t>(index)];
     wchar_t target[MAX_PATH * 4]{};
     if (!choose_alias_path(entry, target, static_cast<DWORD>(std::size(target)))) return;
+    if (fs::path(target) == entry.path) return;
     std::error_code ec;
-    fs::copy_file(entry.path, fs::path(target), fs::copy_options::none, ec);
+    fs::copy_file(entry.path, fs::path(target), fs::copy_options::overwrite_existing, ec);
     if (ec) {
         MessageBoxW(g_window, L"エイリアスを複製できませんでした。", L"Alias Manager", MB_ICONERROR);
         return;
@@ -243,9 +221,7 @@ static void rename_selected() {
     if (!choose_alias_path(entry, target, static_cast<DWORD>(std::size(target)))) return;
     fs::path targetPath(target);
     if (targetPath == entry.path) return;
-    std::error_code ec;
-    fs::rename(entry.path, targetPath, ec);
-    if (ec) {
+    if (!MoveFileExW(entry.path.c_str(), target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
         MessageBoxW(g_window, L"エイリアス名を変更できませんでした。", L"Alias Manager", MB_ICONERROR);
         return;
     }
