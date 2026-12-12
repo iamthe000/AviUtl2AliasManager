@@ -80,10 +80,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart("v")
           gh release create $env:GITHUB_REF_NAME `
             --title $env:GITHUB_REF_NAME `
             --generate-notes `
             dist/AliasManager.au2pkg.zip `
             dist/AliasManager.aux2 `
-            dist/*.zip `
-            dist/*.tar.gz
+            "dist/AliasManager-$version.zip" `
+            "dist/AliasManager-$version.tar.gz"
